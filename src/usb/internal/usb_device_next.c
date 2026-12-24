@@ -111,6 +111,7 @@ struct usb_raw_data {
 	struct usbd_class_data *c_data;
 	struct request_ctx *ctx;
 	struct k_sem telemetry_tick;
+	struct k_sem bulk_tx_wake;
 	struct k_sem telemetry_slot;
 	struct k_sem stream_slot;
 	struct k_sem telemetry_iso_slot;
@@ -146,6 +147,15 @@ static uint8_t usb_raw_get_intr_out(struct usbd_class_data *const c_data)
 	return desc->ep_intr_out.bEndpointAddress;
 }
 
+/* ISO builds only need to wake bulk TX on a shared buffer release if a reply is queued. */
+static void usb_raw_notify_buffer_release(struct usb_raw_data *data)
+{
+	if (!k_fifo_is_empty(data->ctx->tx_queue) ||
+	    (!IS_ENABLED(CONFIG_RAW_USB_TELEMETRY_ISO) && k_sem_count_get(&data->telemetry_tick))) {
+		k_sem_give(&data->bulk_tx_wake);
+	}
+}
+
 static void usb_raw_arm_out(struct usb_raw_data *data, uint8_t ep, unsigned int busy_bit)
 {
 	if (ep == 0 || !atomic_test_bit(&data->state, RAW_USB_CLASS_ENABLED) ||
@@ -166,6 +176,7 @@ static void usb_raw_arm_out(struct usb_raw_data *data, uint8_t ep, unsigned int 
 		}
 		LOG_DBG("Failed to arm OUT endpoint 0x%02x: %d", ep, err);
 		net_buf_unref(buf);
+		usb_raw_notify_buffer_release(data);
 	}
 
 	/* No completion will clear the flag: the controller did not take ownership. */
@@ -304,6 +315,7 @@ static void usb_raw_finish_out(struct usb_raw_data *data, struct net_buf *buf)
 	net_buf_unref(buf);
 	atomic_clear_bit(&data->state, busy_bit);
 	usb_raw_arm_out(data, ep, busy_bit);
+	usb_raw_notify_buffer_release(data);
 }
 
 static void usb_raw_rx_thread(void *p1, void *p2, void *p3)
@@ -336,6 +348,7 @@ static void usb_raw_enable(struct usbd_class_data *const c_data)
 	atomic_set_bit(&usb_data->state, RAW_USB_CLASS_ENABLED);
 
 	usb_raw_arm_out_endpoints(usb_data);
+	k_sem_give(&usb_data->bulk_tx_wake);
 }
 
 static void usb_raw_disable(struct usbd_class_data *const c_data)
@@ -346,6 +359,7 @@ static void usb_raw_disable(struct usbd_class_data *const c_data)
 	atomic_clear_bit(&usb_data->state, RAW_USB_CLASS_SUSPENDED);
 	atomic_inc(&usb_data->rx_epoch);
 	k_work_cancel_delayable(&usb_data->out_retry);
+	k_sem_give(&usb_data->bulk_tx_wake);
 	LOG_INF("Configuration disabled");
 }
 
@@ -369,6 +383,7 @@ static void usb_raw_resumed(struct usbd_class_data *const c_data)
 	struct usb_raw_data *usb_data = dev->data;
 	atomic_clear_bit(&usb_data->state, RAW_USB_CLASS_SUSPENDED);
 	usb_raw_arm_out_endpoints(usb_data);
+	k_sem_give(&usb_data->bulk_tx_wake);
 }
 
 static int usb_raw_request(struct usbd_class_data *const c_data, struct net_buf *buf, int err)
@@ -390,6 +405,7 @@ static int usb_raw_request(struct usbd_class_data *const c_data, struct net_buf 
 		} else {
 			k_sem_give(&usb_data->stream_slot);
 		}
+		usb_raw_notify_buffer_release(usb_data);
 		return err;
 	}
 
@@ -400,6 +416,7 @@ static int usb_raw_request(struct usbd_class_data *const c_data, struct net_buf 
 		 */
 		err = usbd_ep_buf_free(uds_ctx, buf);
 		k_sem_give(&usb_data->telemetry_iso_slot);
+		usb_raw_notify_buffer_release(usb_data);
 		return err;
 	}
 #endif
@@ -513,14 +530,62 @@ struct usbd_class_api usbd_usb_raw_api = {
 	.init = usb_raw_init,
 };
 
-/// BULK TX thread: serves the request/response stream FIFO on the BULK IN
-/// endpoint.
-///
-/// With the isochronous telemetry transport compiled in, periodic periphery
-/// data is sent on the ISO endpoint, so this thread only drains the stream.
-/// Otherwise it also serves telemetry: when a UDC credit or buffer is busy the
-/// tick is skipped and the freshest snapshot is sent on the next poll
-/// (latest-wins, a new sample arrives shortly).
+/* Leave the reply queued until both a credit and a UDC buffer are available. */
+static void usb_raw_send_bulk_reply(struct usb_raw_data *data)
+{
+	if (k_fifo_is_empty(data->ctx->tx_queue) ||
+	    k_sem_take(&data->stream_slot, K_NO_WAIT) != 0) {
+		return;
+	}
+
+	struct net_buf *out = get_udc_buf(data->c_data, K_NO_WAIT);
+	if (!out) {
+		k_sem_give(&data->stream_slot);
+		return;
+	}
+
+	/* The bulk TX thread is the only consumer of this FIFO. */
+	struct net_buf *reply = k_fifo_get(data->ctx->tx_queue, K_NO_WAIT);
+	((struct usb_raw_buf_info *)udc_get_buf_info(out))->pkg_type = PACKAGE_TYPE_STREAM;
+	if (usb_raw_tx_enqueue(data->c_data, reply, out) != 0) {
+		net_buf_unref(out);
+		k_sem_give(&data->stream_slot);
+	}
+	net_buf_unref(reply);
+	usb_raw_notify_buffer_release(data);
+}
+
+#if !IS_ENABLED(CONFIG_RAW_USB_TELEMETRY_ISO)
+static void usb_raw_send_bulk_snapshot(struct usb_raw_data *data)
+{
+	if (!k_sem_count_get(&data->telemetry_tick) ||
+	    k_sem_take(&data->telemetry_slot, K_NO_WAIT) != 0) {
+		return;
+	}
+
+	struct net_buf *out = get_udc_buf(data->c_data, K_NO_WAIT);
+	if (out) {
+		struct telemetry_snapshot snapshot;
+
+		k_sem_take(&data->telemetry_tick, K_NO_WAIT);
+		if (take_periphery_snapshot(&snapshot)) {
+			telemetry_fill_packet(out, &snapshot);
+			((struct usb_raw_buf_info *)udc_get_buf_info(out))->pkg_type =
+				PACKAGE_TYPE_TELEMETRY;
+			if (usb_raw_ep_enqueue(data->c_data, out) == 0) {
+				return;
+			}
+		}
+		net_buf_unref(out);
+	}
+	k_sem_give(&data->telemetry_slot);
+	if (out) {
+		usb_raw_notify_buffer_release(data);
+	}
+}
+#endif
+
+/* Producers, buffer releases and USB state changes wake the bulk sender. */
 static void usb_raw_tx_thread(void *p1, void *p2, void *p3)
 {
 	struct usbd_class_data *const c_data = p1;
@@ -529,83 +594,23 @@ static void usb_raw_tx_thread(void *p1, void *p2, void *p3)
 	ARG_UNUSED(p2);
 	ARG_UNUSED(p3);
 
-#if IS_ENABLED(CONFIG_RAW_USB_TELEMETRY_ISO)
-	struct k_poll_event events[1];
-#else
-	struct k_poll_event events[2];
-	k_poll_event_init(&events[1], K_POLL_TYPE_SEM_AVAILABLE, 0, &data->telemetry_tick);
-#endif
-	k_poll_event_init(&events[0], K_POLL_TYPE_FIFO_DATA_AVAILABLE, K_POLL_MODE_NOTIFY_ONLY,
-			  data->ctx->tx_queue);
-
-	struct net_buf *buf;
-	struct net_buf *udc_buf;
-
 	while (1) {
-		k_poll(events, ARRAY_SIZE(events), K_USEC(250));
+		k_sem_take(&data->bulk_tx_wake, K_FOREVER);
+		if (!atomic_test_bit(&data->state, RAW_USB_CLASS_ENABLED)) {
+			struct net_buf *reply;
+			while ((reply = k_fifo_get(data->ctx->tx_queue, K_NO_WAIT)) != NULL) {
+				net_buf_unref(reply);
+			}
+			continue;
+		}
+		if (atomic_test_bit(&data->state, RAW_USB_CLASS_SUSPENDED)) {
+			continue;
+		}
 
+		usb_raw_send_bulk_reply(data);
 #if !IS_ENABLED(CONFIG_RAW_USB_TELEMETRY_ISO)
-		if (events[1].state == K_POLL_STATE_SEM_AVAILABLE) {
-			events[1].state = K_POLL_STATE_NOT_READY;
-
-			if (k_sem_take(&data->telemetry_slot, K_NO_WAIT) != 0) {
-				continue;
-			}
-
-			udc_buf = get_udc_buf(c_data, K_NO_WAIT);
-			if (!udc_buf) {
-				k_sem_give(&data->telemetry_slot);
-				continue;
-			}
-
-			k_sem_take(&data->telemetry_tick, K_NO_WAIT);
-
-			struct telemetry_snapshot snapshot;
-
-			if (take_periphery_snapshot(&snapshot)) {
-				telemetry_fill_packet(udc_buf, &snapshot);
-				((struct usb_raw_buf_info *)udc_get_buf_info(udc_buf))->pkg_type =
-					PACKAGE_TYPE_TELEMETRY;
-				if (usb_raw_ep_enqueue(c_data, udc_buf)) {
-					k_sem_give(&data->telemetry_slot);
-					net_buf_unref(udc_buf);
-				}
-			} else {
-				k_sem_give(&data->telemetry_slot);
-				net_buf_unref(udc_buf);
-			}
-		}
+		usb_raw_send_bulk_snapshot(data);
 #endif
-
-		if (events[0].state == K_POLL_STATE_FIFO_DATA_AVAILABLE) {
-			events[0].state = K_POLL_STATE_NOT_READY;
-
-			if (k_sem_take(&data->stream_slot, K_NO_WAIT) != 0) {
-				continue;
-			}
-
-			udc_buf = get_udc_buf(c_data, K_NO_WAIT);
-
-			if (!udc_buf) {
-				k_sem_give(&data->stream_slot);
-				continue;
-			}
-
-			buf = k_fifo_get(data->ctx->tx_queue, K_NO_WAIT);
-			if (!buf) {
-				k_sem_give(&data->stream_slot);
-				net_buf_unref(udc_buf);
-				continue;
-			}
-
-			((struct usb_raw_buf_info *)udc_get_buf_info(udc_buf))->pkg_type =
-				PACKAGE_TYPE_STREAM;
-			if (usb_raw_tx_enqueue(c_data, buf, udc_buf)) {
-				k_sem_give(&data->stream_slot);
-				net_buf_unref(udc_buf);
-			}
-			net_buf_unref(buf);
-		}
 	}
 }
 
@@ -665,6 +670,7 @@ static void usb_raw_iso_telemetry_thread(void *p1, void *p2, void *p3)
 		if (usb_raw_ep_enqueue(c_data, udc_buf)) {
 			k_sem_give(&data->telemetry_iso_slot);
 			net_buf_unref(udc_buf);
+			usb_raw_notify_buffer_release(data);
 		}
 	}
 }
@@ -763,6 +769,7 @@ static void usb_raw_iso_telemetry_thread(void *p1, void *p2, void *p3)
 		.c_data = &usb_raw_##n,                                                            \
 		.ctx = &request_ctx_##n,                                                           \
 		.telemetry_tick = Z_SEM_INITIALIZER(usb_raw_data_##n.telemetry_tick, 0, 1),        \
+		.bulk_tx_wake = Z_SEM_INITIALIZER(usb_raw_data_##n.bulk_tx_wake, 0, 1),            \
 		.telemetry_slot = Z_SEM_INITIALIZER(usb_raw_data_##n.telemetry_slot, UDC_CREDITS,  \
 						    UDC_CREDITS),                                  \
 		.stream_slot =                                                                     \
@@ -775,6 +782,7 @@ static void usb_raw_iso_telemetry_thread(void *p1, void *p2, void *p3)
 	{                                                                                          \
 		struct usb_raw_data *data = dev->data;                                             \
 		request_ctx_##n.telemetry_tick = &data->telemetry_tick;                            \
+		request_ctx_##n.bulk_tx_wake = &data->bulk_tx_wake;                                \
 		k_msgq_init(&data->rx_queue, (char *)data->rx_items, sizeof(data->rx_items[0]),    \
 			    ARRAY_SIZE(data->rx_items));                                           \
 		k_thread_create(&usb_rx_thread_##n, usb_rx_stack_##n,                              \

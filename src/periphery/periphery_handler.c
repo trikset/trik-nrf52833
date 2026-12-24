@@ -94,6 +94,9 @@ static void telemetry_produce(void)
 	irq_unlock(key);
 
 	k_sem_give(global_ctx->telemetry_tick);
+	if (!IS_ENABLED(CONFIG_RAW_USB_TELEMETRY_ISO)) {
+		k_sem_give(global_ctx->bulk_tx_wake);
+	}
 }
 
 static void telemetry_timer_handler(nrf_timer_event_t event, void *context)

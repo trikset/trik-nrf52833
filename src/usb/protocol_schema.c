@@ -31,13 +31,6 @@ static struct net_buf *usb_buf_get_rx(k_timeout_t timeout)
 	return net_buf_alloc(&usb_rx_pool, timeout);
 }
 
-/// Enqueue a ready-to-send packet into the TX FIFO.
-/// The TX thread wakes up via k_poll when data is available.
-static void push_task(struct request_ctx *ctx, struct net_buf *buf)
-{
-	k_fifo_put(ctx->tx_queue, buf);
-}
-
 int create_packet(const struct comm_header *in_hdr, const void *data, size_t len,
 		  struct net_buf **out)
 {
@@ -62,7 +55,8 @@ int create_packet(const struct comm_header *in_hdr, const void *data, size_t len
 
 void push_packet(struct request_ctx *ctx, struct net_buf *buf)
 {
-	push_task(ctx, buf);
+	k_fifo_put(ctx->tx_queue, buf);
+	k_sem_give(ctx->bulk_tx_wake);
 }
 
 static int perform_stream_request(struct request_ctx *ctx, struct net_buf *buf)

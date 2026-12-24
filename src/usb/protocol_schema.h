@@ -37,10 +37,12 @@
 /// (tx_queue), so that the response can be routed back correctly. In asynchronous scenarios,
 /// the device may also generate responses or follow-up requests targeting the same queue.
 ///
-/// telemetry_tick is signaled by the timer ISR and consumed by the TX thread via k_poll.
+/// telemetry_tick signals a new snapshot; bulk_tx_wake also signals queued replies
+/// and newly available endpoint resources.
 struct request_ctx {
 	struct k_fifo *tx_queue;
 	struct k_sem *telemetry_tick;
+	struct k_sem *bulk_tx_wake;
 };
 
 #define HEADER_SIZE     sizeof(struct comm_header)
